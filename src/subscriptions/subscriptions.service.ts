@@ -77,14 +77,17 @@ export class SubscriptionsService {
     return plan;
   }
 
-  // Payfest is the only checkout path now (Midtrans is only reached
-  // through it) — available:false means checkout genuinely cannot
-  // succeed right now (integration off or misconfigured), not "fall back
-  // to something else." Callers should disable the Subscribe/Pay button
-  // and show why, rather than attempt checkout anyway.
+  // Payfest is used only while it's switched on in Settings > Integrations.
+  // When it's off, checkout falls back to the direct Midtrans Snap flow
+  // (provider "midtrans"), where the Snap popup lets the user pick the
+  // channel itself, so there's no method list to return.
   async getAvailablePaymentMethods() {
     if (!(await this.payfestClient.isEnabled())) {
-      return { provider: 'payfest', available: false, methods: [] };
+      return {
+        provider: 'midtrans',
+        available: !!this.configService.get<string>('MIDTRANS_SERVER_KEY'),
+        methods: [],
+      };
     }
     const [methods, disabledCodes] = await Promise.all([
       this.payfestClient.listPaymentMethods(),
@@ -110,21 +113,142 @@ export class SubscriptionsService {
     return new Set(disabled.map((d) => d.code));
   }
 
-  // Payfest is the only checkout path — Midtrans is only ever reached
-  // through it now (see PayfestClientService). This used to branch to a
-  // direct Midtrans Snap call when paymentMethodCode was omitted; that
-  // path is gone, so paymentMethodCode is required (the controller's DTO
-  // enforces this before it ever reaches here).
+  // Payfest on  -> Payfest checkout, paymentMethodCode required.
+  // Payfest off -> direct Midtrans Snap checkout (the pre-Payfest flow),
+  //                paymentMethodCode ignored.
   async createCheckoutToken(
     userId: string,
     planCode: string,
-    paymentMethodCode: string,
+    paymentMethodCode?: string,
   ) {
     const plan = await this.getPlanByCode(planCode);
     const user = await this.prisma.user.findUnique({ where: { id: userId } });
     if (!user) throw new NotFoundException('User not found');
 
-    return this.createPayfestCheckout(user, plan, paymentMethodCode);
+    if (await this.payfestClient.isEnabled()) {
+      if (!paymentMethodCode) {
+        throw new BadRequestException(
+          'paymentMethodCode is required — call GET /subscriptions/payment-methods first',
+        );
+      }
+      return this.createPayfestCheckout(user, plan, paymentMethodCode);
+    }
+
+    return this.createMidtransCheckout(user, plan);
+  }
+
+  private async createMidtransCheckout(
+    user: {
+      id: string;
+      email: string;
+      username: string;
+      fullName: string | null;
+    },
+    plan: SubscriptionPlan,
+  ) {
+    const midtransServerKey = this.configService.get<string>(
+      'MIDTRANS_SERVER_KEY',
+    );
+    if (!midtransServerKey) {
+      throw new InternalServerErrorException('Midtrans Server Key not found');
+    }
+
+    const orderId = `SUB-${user.id.substring(0, 8)}-${Date.now()}`;
+    const amount = Number(plan.discountPrice || plan.price);
+
+    const isProduction =
+      this.configService.get<string>('MIDTRANS_IS_PRODUCTION') === 'true';
+    const snapUrl = isProduction
+      ? 'https://app.midtrans.com/snap/v1/transactions'
+      : 'https://app.sandbox.midtrans.com/snap/v1/transactions';
+
+    const authString = Buffer.from(`${midtransServerKey}:`).toString('base64');
+
+    const payload = {
+      transaction_details: {
+        order_id: orderId,
+        gross_amount: amount,
+      },
+      customer_details: {
+        first_name: user.fullName || user.username,
+        email: user.email,
+      },
+      item_details: [
+        {
+          id: plan.id,
+          price: amount,
+          quantity: 1,
+          name: plan.name,
+        },
+      ],
+    };
+
+    let data: {
+      token?: string;
+      redirect_url?: string;
+      error_messages?: string[];
+    };
+    try {
+      const response = await fetch(snapUrl, {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+          Authorization: `Basic ${authString}`,
+        },
+        body: JSON.stringify(payload),
+      });
+      data = (await response.json()) as typeof data;
+      if (!response.ok || !data.token) {
+        throw new Error(data.error_messages?.[0] || 'Midtrans error');
+      }
+    } catch (error) {
+      this.logger.error(`Midtrans Checkout Error: ${(error as Error).message}`);
+      throw new InternalServerErrorException(
+        (error as Error).message || 'Failed to initiate payment',
+      );
+    }
+
+    await this.prisma.paymentTransaction.create({
+      data: {
+        orderId,
+        userId: user.id,
+        planId: plan.id,
+        amount,
+        snapToken: data.token,
+        status: PaymentStatus.PENDING,
+        method: PaymentMethod.MIDTRANS,
+      },
+    });
+
+    await this.logsService.create({
+      userId: user.id,
+      actionType: LogActionType.SUBSCRIPTION_CHECKOUT,
+      entityType: 'SubscriptionPlan',
+      entityId: plan.id,
+      description: `User initiated Midtrans checkout for ${plan.name}`,
+      details: { orderId, planCode: plan.code, amount },
+    });
+
+    // Fire-and-forget — a Sheets outage must never block checkout.
+    this.logCheckoutToSheets({
+      userId: user.id,
+      email: user.email,
+      fullName: user.fullName || user.username,
+      planCode: plan.code,
+      planName: plan.name,
+      amount,
+      orderId,
+    }).catch((err: Error) =>
+      this.logger.warn(`[GoogleSheets] Failed to log checkout: ${err.message}`),
+    );
+
+    return {
+      provider: 'midtrans',
+      order_id: orderId,
+      snap_token: data.token,
+      redirect_url: data.redirect_url,
+    };
   }
 
   private async createPayfestCheckout(
@@ -187,8 +311,7 @@ export class SubscriptionsService {
       },
     });
 
-    // Fire-and-forget, same as the retired direct-Midtrans path used to
-    // do — a Sheets outage must never block checkout.
+    // Fire-and-forget — a Sheets outage must never block checkout.
     this.logCheckoutToSheets({
       userId: user.id,
       email: user.email,

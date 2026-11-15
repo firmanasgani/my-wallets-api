@@ -28,10 +28,10 @@ export class SubscriptionsController {
     return this.subscriptionsService.getPlanByCode(code);
   }
 
-  // The channels the client should let the user pick from before calling
-  // checkout — sourced from Payfest when it's enabled (Settings >
-  // Integrations), so the catalog there is the single source of truth
-  // instead of a hardcoded list on either side.
+  // Which checkout provider is active plus, for Payfest, the channels the
+  // client should let the user pick from. provider "midtrans" (Payfest
+  // switched off in Settings > Integrations) means: skip the picker and
+  // open the Snap popup with the token returned by checkout.
   @Get('payment-methods')
   async getPaymentMethods() {
     return this.subscriptionsService.getAvailablePaymentMethods();
@@ -40,14 +40,11 @@ export class SubscriptionsController {
   @UseGuards(JwtAuthGuard)
   @Post('checkout')
   async checkout(
-    @Body() body: { planCode: string; paymentMethodCode: string },
+    // paymentMethodCode is required only while Payfest is enabled — the
+    // service enforces that, since the controller can't know the toggle.
+    @Body() body: { planCode: string; paymentMethodCode?: string },
     @Request() req,
   ) {
-    if (!body.paymentMethodCode) {
-      throw new BadRequestException(
-        'paymentMethodCode is required — call GET /subscriptions/payment-methods first',
-      );
-    }
     return this.subscriptionsService.createCheckoutToken(
       req.user.id,
       body.planCode,
