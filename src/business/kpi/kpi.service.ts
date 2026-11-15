@@ -79,7 +79,7 @@ export class KpiService {
       }),
 
       // 4–7. Invoice stats (unchanged)
-      this.prisma.invoice.count({ where: { companyId: company.id, sentAt: curRange } }),
+      this.prisma.invoice.count({ where: { companyId: company.id, sentAt: curRange, status: { not: InvoiceStatus.CANCELLED } } }),
       this.prisma.invoice.count({ where: { companyId: company.id, status: InvoiceStatus.PAID, paidAt: curRange } }),
       this.prisma.invoice.aggregate({
         where: { companyId: company.id, status: InvoiceStatus.OVERDUE },

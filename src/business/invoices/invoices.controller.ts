@@ -27,6 +27,7 @@ import { Company, CompanyMemberRole, InvoiceStatus, User } from '@prisma/client'
 import { CreateInvoiceDto } from './dto/create-invoice.dto';
 import { UpdateInvoiceDto } from './dto/update-invoice.dto';
 import { PayInvoiceDto } from './dto/pay-invoice.dto';
+import { CancelInvoiceDto } from './dto/update-invoice-template.dto';
 
 @Controller('business/invoices')
 @UseGuards(BusinessSubscriptionGuard, CompanyMemberGuard, CompanyRoleGuard)
@@ -105,7 +106,6 @@ export class InvoicesController {
     @GetCompany() company: Company,
     @Param('id', ParseUUIDPipe) id: string,
   ) {
-
     return this.service.send(user.id, company.id, id);
   }
 
@@ -118,6 +118,19 @@ export class InvoicesController {
     @Body() dto: PayInvoiceDto,
   ) {
     return this.service.pay(user.id, company.id, id, dto);
+  }
+
+  /** Void an unpaid invoice while keeping it (and its number) for the audit trail. */
+  @Post(':id/cancel')
+  @HttpCode(HttpStatus.OK)
+  @RequireCompanyRole(CompanyMemberRole.STAFF)
+  cancel(
+    @GetUser() user: User,
+    @GetCompany() company: Company,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: CancelInvoiceDto,
+  ) {
+    return this.service.cancel(user.id, company.id, id, dto);
   }
 
   @Post(':id/send-email')

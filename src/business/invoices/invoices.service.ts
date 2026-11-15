@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   Injectable,
   Logger,
   NotFoundException,
@@ -13,9 +14,32 @@ import { UpdateInvoiceDto } from './dto/update-invoice.dto';
 import { PayInvoiceDto } from './dto/pay-invoice.dto';
 import { randomUUID } from 'crypto';
 import { Resend } from 'resend';
-import { buildInvoiceEmailHtml } from './invoice-email.template';
+import {
+  buildInvoiceEmailHtml,
+  INVOICE_LOGO_CID,
+  toInvoiceEmailData,
+} from './invoice-email.template';
+import { InvoiceTemplateService } from './template/invoice-template.service';
+import { CancelInvoiceDto } from './dto/update-invoice-template.dto';
 
 const EMAIL_COOLDOWN_MS = 10 * 60 * 1000; // 10 menit
+
+/** Unpaid statuses that may be cancelled (voided) or deleted. */
+const CANCELLABLE_STATUSES: InvoiceStatus[] = [
+  InvoiceStatus.DRAFT,
+  InvoiceStatus.SENT,
+  InvoiceStatus.OVERDUE,
+];
+const DELETABLE_STATUSES: InvoiceStatus[] = [...CANCELLABLE_STATUSES, InvoiceStatus.CANCELLED];
+
+const INVOICE_EMAIL_INCLUDE = {
+  company: true,
+  items: true,
+  paymentBankAccount: true,
+  taxConfig: true,
+} satisfies Prisma.InvoiceInclude;
+
+type InvoiceForEmail = Prisma.InvoiceGetPayload<{ include: typeof INVOICE_EMAIL_INCLUDE }>;
 
 @Injectable()
 export class InvoicesService {
@@ -26,7 +50,59 @@ export class InvoicesService {
     private prisma: PrismaService,
     private logsService: LogsService,
     private minioService: MinioService,
+    private templateService: InvoiceTemplateService,
   ) {}
+
+  private isDemoEmail(email: string | null | undefined) {
+    return email?.toLowerCase() === 'demo@firmanasgani.id';
+  }
+
+  /**
+   * Render the invoice with the company's template and send it via Resend.
+   * The company logo is attached inline (CID) — the most widely supported way
+   * to show images in email (Gmail blocks data: URIs, presigned URLs expire).
+   */
+  private async deliverInvoiceEmail(invoice: InvoiceForEmail, to: string) {
+    const [template, logo] = await Promise.all([
+      this.templateService.getSettings(invoice.companyId),
+      this.templateService.getCompanyLogo(invoice.company),
+    ]);
+    const inlineLogo = logo && template.showLogo ? logo : null;
+
+    const html = buildInvoiceEmailHtml(toInvoiceEmailData(invoice), {
+      template,
+      logoSrc: inlineLogo ? `cid:${INVOICE_LOGO_CID}` : null,
+    });
+
+    const resend = new Resend(process.env.RESEND_API_KEY);
+    const from = (process.env.SMTP_FROM || 'Moneytory <noreply@moneytory.com>').replace(/^["']|["']$/g, '');
+    const title = template.title?.trim() || 'Invoice';
+    const subject =
+      invoice.status === InvoiceStatus.CANCELLED
+        ? `[Dibatalkan] ${title} ${invoice.invoiceNumber} dari ${invoice.company.name}`
+        : `${title} ${invoice.invoiceNumber} dari ${invoice.company.name}`;
+
+    const { error } = await resend.emails.send({
+      from,
+      to,
+      subject,
+      html,
+      ...(inlineLogo
+        ? {
+            attachments: [
+              {
+                filename: inlineLogo.filename,
+                content: inlineLogo.buffer,
+                contentType: inlineLogo.contentType,
+                contentId: INVOICE_LOGO_CID,
+              },
+            ],
+          }
+        : {}),
+    });
+    // The Resend SDK reports API failures via `error` instead of throwing.
+    if (error) throw new Error(`${error.name}: ${error.message}`);
+  }
 
   // ───────────────────────────────────────────────────
   // Helpers
@@ -384,16 +460,11 @@ export class InvoicesService {
 
   async send(userId: string, companyId: string, id: string) {
     const userData = await this.prisma.user.findFirst({ where: { id: userId }, select: { id: true, email: true } });
-    const isDemoAccount = userData?.email?.toLowerCase() === 'demo@firmanasgani.id';
+    const isDemoAccount = this.isDemoEmail(userData?.email);
 
     const invoice = await this.prisma.invoice.findFirst({
       where: { id, companyId },
-      include: {
-        company: true,
-        items: true,
-        paymentBankAccount: true,
-        taxConfig: true,
-      },
+      include: INVOICE_EMAIL_INCLUDE,
     });
     if (!invoice) throw new NotFoundException('Invoice not found.');
     if (invoice.status !== InvoiceStatus.DRAFT) {
@@ -406,53 +477,17 @@ export class InvoicesService {
       data: { status: InvoiceStatus.SENT, sentAt: now },
     });
 
-    // Kirim email ke clientEmail jika ada dan bukan akun demo
+    // Kirim email ke clientEmail jika ada dan bukan akun demo.
+    // Kegagalan email tidak membatalkan status SENT, tapi dilaporkan ke UI.
+    let emailSent = false;
+    let emailError: string | null = null;
     if (invoice.clientEmail && !isDemoAccount) {
       try {
-        const resend = new Resend(process.env.RESEND_API_KEY);
-        const from = (process.env.SMTP_FROM || 'Moneytory <noreply@moneytory.com>').replace(
-          /^["']|["']$/g,
-          '',
-        );
-
-        const html = buildInvoiceEmailHtml({
-          companyName: invoice.company.name,
-          companyAddress: invoice.company.address,
-          companyPhone: invoice.company.phone,
-          companyEmail: invoice.company.email,
-          invoiceNumber: invoice.invoiceNumber,
-          status: InvoiceStatus.SENT,
-          issueDate: invoice.issueDate,
-          dueDate: invoice.dueDate,
-          clientName: invoice.clientName,
-          clientEmail: invoice.clientEmail,
-          clientAddress: invoice.clientAddress,
-          subtotal: invoice.subtotal,
-          taxAmount: invoice.taxAmount,
-          totalAmount: invoice.totalAmount,
-          amountPaid: invoice.amountPaid,
-          notes: invoice.notes,
-          items: invoice.items,
-          bankName: invoice.paymentBankAccount?.bankName ?? null,
-          bankAccountNumber: invoice.paymentBankAccount?.accountNumber ?? null,
-          bankAccountHolder: invoice.paymentBankAccount?.accountHolder ?? null,
-          companyTaxEnabled: invoice.company.taxEnabled,
-          companyTaxRate: Number(invoice.company.taxRate).toString(),
-          withholdingTaxAmount: (invoice as any).withholdingTaxAmount ?? new Prisma.Decimal(0),
-          taxConfigName: invoice.taxConfig?.name ?? null,
-          taxConfigType: invoice.taxConfig?.type ?? null,
-          taxConfigRate: invoice.taxConfig ? Number(invoice.taxConfig.rate).toString() : null,
-        });
-
-        await resend.emails.send({
-          from,
-          to: invoice.clientEmail,
-          subject: `Invoice ${invoice.invoiceNumber} dari ${invoice.company.name}`,
-          html,
-        });
-
+        await this.deliverInvoiceEmail({ ...invoice, status: InvoiceStatus.SENT }, invoice.clientEmail);
         this.emailCooldown.set(id, now);
+        emailSent = true;
       } catch (err) {
+        emailError = 'Invoice ditandai terkirim, namun email gagal dikirim. Coba kirim ulang email.';
         this.logger.warn(`Failed to send invoice email for ${invoice.invoiceNumber}: ${err}`);
       }
     }
@@ -463,36 +498,35 @@ export class InvoicesService {
       entityType: 'Invoice',
       entityId: id,
       description: `Invoice ${invoice.invoiceNumber} marked as SENT.`,
-      details: null,
+      details: { emailSent },
     });
 
     if (isDemoAccount) {
       return {
         ...updated,
+        emailSent,
         demoEmailSkipped: true,
         demoNote: 'Invoice berhasil diperbarui ke status SENT, namun email tidak dikirim karena ini adalah akun demo.',
       };
     }
 
-    return updated;
+    return { ...updated, emailSent, emailError };
   }
 
   async sendEmail(userId: string, companyId: string, id: string) {
     const userData = await this.prisma.user.findFirst({ where: { id: userId }, select: { email: true } });
-    const isDemoAccount = userData?.email?.toLowerCase() === 'demo@firmanasgani.id';
+    const isDemoAccount = this.isDemoEmail(userData?.email);
 
     const invoice = await this.prisma.invoice.findFirst({
       where: { id, companyId },
-      include: {
-        company: true,
-        items: true,
-        paymentBankAccount: true,
-        taxConfig: true,
-      },
+      include: INVOICE_EMAIL_INCLUDE,
     });
     if (!invoice) throw new NotFoundException('Invoice not found.');
     if (invoice.status === InvoiceStatus.PAID) {
       throw new BadRequestException('Cannot resend email for a fully paid invoice.');
+    }
+    if (invoice.status === InvoiceStatus.CANCELLED) {
+      throw new BadRequestException('Cannot send email for a cancelled invoice.');
     }
     if (!invoice.clientEmail) {
       throw new BadRequestException('Invoice does not have a client email address.');
@@ -518,47 +552,12 @@ export class InvoicesService {
       };
     }
 
-    const resend = new Resend(process.env.RESEND_API_KEY);
-    const from = (process.env.SMTP_FROM || 'Moneytory <noreply@moneytory.com>').replace(
-      /^["']|["']$/g,
-      '',
-    );
-
-    const html = buildInvoiceEmailHtml({
-      companyName: invoice.company.name,
-      companyAddress: invoice.company.address,
-      companyPhone: invoice.company.phone,
-      companyEmail: invoice.company.email,
-      invoiceNumber: invoice.invoiceNumber,
-      status: invoice.status,
-      issueDate: invoice.issueDate,
-      dueDate: invoice.dueDate,
-      clientName: invoice.clientName,
-      clientEmail: invoice.clientEmail,
-      clientAddress: invoice.clientAddress,
-      subtotal: invoice.subtotal,
-      taxAmount: invoice.taxAmount,
-      totalAmount: invoice.totalAmount,
-      amountPaid: invoice.amountPaid,
-      notes: invoice.notes,
-      items: invoice.items,
-      bankName: invoice.paymentBankAccount?.bankName ?? null,
-      bankAccountNumber: invoice.paymentBankAccount?.accountNumber ?? null,
-      bankAccountHolder: invoice.paymentBankAccount?.accountHolder ?? null,
-      companyTaxEnabled: invoice.company.taxEnabled,
-      companyTaxRate: Number(invoice.company.taxRate).toString(),
-      withholdingTaxAmount: (invoice as any).withholdingTaxAmount ?? new Prisma.Decimal(0),
-      taxConfigName: invoice.taxConfig?.name ?? null,
-      taxConfigType: invoice.taxConfig?.type ?? null,
-      taxConfigRate: invoice.taxConfig ? Number(invoice.taxConfig.rate).toString() : null,
-    });
-
-    await resend.emails.send({
-      from,
-      to: invoice.clientEmail,
-      subject: `Invoice ${invoice.invoiceNumber} dari ${invoice.company.name}`,
-      html,
-    });
+    try {
+      await this.deliverInvoiceEmail(invoice, invoice.clientEmail);
+    } catch (err) {
+      this.logger.warn(`Failed to resend invoice email for ${invoice.invoiceNumber}: ${err}`);
+      throw new BadRequestException('Email invoice gagal dikirim. Silakan coba lagi beberapa saat.');
+    }
 
     this.emailCooldown.set(id, now);
 
@@ -754,30 +753,89 @@ export class InvoicesService {
         };
   }
 
+  /**
+   * Make sure an invoice has no money attached to it. Partially-paid invoices
+   * keep status SENT/OVERDUE but already have payment journals, so removing or
+   * voiding them would leave the ledger inconsistent.
+   */
+  private async assertNoPayments(invoice: { id: string; invoiceNumber: string; amountPaid: Prisma.Decimal }, action: string) {
+    if (new Prisma.Decimal(invoice.amountPaid).gt(0)) {
+      throw new BadRequestException(
+        `Invoice ${invoice.invoiceNumber} sudah menerima pembayaran sebagian, sehingga tidak dapat ${action}.`,
+      );
+    }
+    const journalCount = await this.prisma.journalEntry.count({ where: { invoiceId: invoice.id } });
+    if (journalCount > 0) {
+      throw new BadRequestException(
+        `Invoice ${invoice.invoiceNumber} sudah memiliki jurnal pembayaran, sehingga tidak dapat ${action}.`,
+      );
+    }
+  }
+
+  async cancel(userId: string, companyId: string, id: string, dto: CancelInvoiceDto) {
+    const invoice = await this.prisma.invoice.findFirst({ where: { id, companyId } });
+    if (!invoice) throw new NotFoundException('Invoice not found.');
+    if (invoice.status === InvoiceStatus.CANCELLED) {
+      throw new BadRequestException('Invoice sudah dibatalkan.');
+    }
+    if (!CANCELLABLE_STATUSES.includes(invoice.status)) {
+      throw new BadRequestException('Invoice yang sudah lunas tidak dapat dibatalkan.');
+    }
+    await this.assertNoPayments(invoice, 'dibatalkan');
+
+    const reason = dto.reason?.trim() || null;
+    // Guarded update: if a payment lands between the check and the write,
+    // the conditions no longer match and nothing is changed.
+    const { count } = await this.prisma.invoice.updateMany({
+      where: { id, companyId, status: { in: CANCELLABLE_STATUSES }, amountPaid: 0 },
+      data: { status: InvoiceStatus.CANCELLED, cancelledAt: new Date(), cancelReason: reason },
+    });
+    if (count === 0) {
+      throw new ConflictException('Status invoice berubah. Muat ulang halaman lalu coba lagi.');
+    }
+
+    await this.logsService.create({
+      userId,
+      actionType: LogActionType.BUSINESS_INVOICE_CANCELLED,
+      entityType: 'Invoice',
+      entityId: id,
+      description: `Invoice ${invoice.invoiceNumber} cancelled (was ${invoice.status}).`,
+      details: { previousStatus: invoice.status, reason },
+    });
+
+    return this.findById(companyId, id);
+  }
+
   async delete(userId: string, companyId: string, id: string) {
     const invoice = await this.prisma.invoice.findFirst({
       where: { id, companyId },
       include: { attachments: true },
     });
     if (!invoice) throw new NotFoundException('Invoice not found.');
-    if (invoice.status !== InvoiceStatus.DRAFT) {
-      throw new BadRequestException('Only DRAFT invoices can be deleted.');
+    if (!DELETABLE_STATUSES.includes(invoice.status)) {
+      throw new BadRequestException('Invoice yang sudah lunas tidak dapat dihapus.');
+    }
+    await this.assertNoPayments(invoice, 'dihapus');
+
+    const { count } = await this.prisma.invoice.deleteMany({
+      where: { id, companyId, status: { in: DELETABLE_STATUSES }, amountPaid: 0 },
+    });
+    if (count === 0) {
+      throw new ConflictException('Status invoice berubah. Muat ulang halaman lalu coba lagi.');
     }
 
-    // Hapus semua attachment dari MinIO
+    // Hapus attachment dari MinIO setelah baris DB terhapus
     for (const att of invoice.attachments) {
       await this.minioService.deleteFile(att.fileUrl).catch(() => null);
     }
-
-    await this.prisma.invoice.delete({ where: { id } });
 
     await this.logsService.create({
       userId,
       actionType: LogActionType.BUSINESS_INVOICE_DELETED,
       entityType: 'Invoice',
       entityId: id,
-      description: `Invoice ${invoice.invoiceNumber} deleted.`,
-      details: null,
+      description: `Invoice ${invoice.invoiceNumber} deleted (status ${invoice.status}).`,
+      details: { previousStatus: invoice.status },
     });
 
     return { message: `Invoice ${invoice.invoiceNumber} deleted.` };

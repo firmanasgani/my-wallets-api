@@ -9,11 +9,13 @@ import {
   Patch,
   Post,
   Put,
+  Res,
   UploadedFile,
   UseGuards,
   UseInterceptors,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
+import type { Response } from 'express';
 import { CompanyService } from './company.service';
 import { CreateCompanyDto } from './dto/create-company.dto';
 import { UpdateCompanyDto } from './dto/update-company.dto';
@@ -53,6 +55,20 @@ export class CompanyController {
     @Body() dto: UpdateCompanyDto,
   ) {
     return this.companyService.update(user.id, company, dto);
+  }
+
+  /**
+   * Stream the company logo through the API. The frontend uses this (with the
+   * auth header) to embed the logo into PDFs without hitting MinIO CORS rules
+   * or expiring presigned URLs.
+   */
+  @Get('logo')
+  @UseGuards(CompanyMemberGuard, CompanyRoleGuard)
+  async getLogo(@GetCompany() company: Company, @Res() res: Response) {
+    const logo = await this.companyService.getLogoFile(company);
+    res.setHeader('Content-Type', logo.contentType);
+    res.setHeader('Cache-Control', 'private, max-age=300');
+    res.send(logo.buffer);
   }
 
   @Patch('logo')

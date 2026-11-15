@@ -74,6 +74,34 @@ export class MinioService {
     }
   }
 
+  /**
+   * Read an object into memory. Used for small files that the API needs to
+   * embed directly (e.g. company logo inside invoice emails / PDFs), which
+   * avoids CORS issues and expiring presigned URLs.
+   */
+  async getFileBuffer(
+    path: string,
+  ): Promise<{ buffer: Buffer; contentType: string }> {
+    const cleanPath = path.startsWith('/') ? path.slice(1) : path;
+    try {
+      const [stat, stream] = await Promise.all([
+        this.minioClient.statObject(this.bucketName, cleanPath),
+        this.minioClient.getObject(this.bucketName, cleanPath),
+      ]);
+      const chunks: Buffer[] = [];
+      for await (const chunk of stream) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      }
+      const contentType =
+        (stat.metaData?.['content-type'] as string | undefined) ??
+        'application/octet-stream';
+      return { buffer: Buffer.concat(chunks), contentType };
+    } catch (error) {
+      this.logger.error(`Error reading file ${cleanPath}: ${error.message}`);
+      throw new InternalServerErrorException('Failed to read file');
+    }
+  }
+
   async getFileUrl(path: string): Promise<string> {
     try {
       // Strip leading slash to prevent double-slash in MinIO URL

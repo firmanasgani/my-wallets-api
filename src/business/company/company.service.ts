@@ -91,6 +91,11 @@ export class CompanyService {
     }
   }
 
+  async getLogoFile(company: Company): Promise<{ buffer: Buffer; contentType: string }> {
+    if (!company.logoUrl) throw new NotFoundException('Company does not have a logo.');
+    return this.minioService.getFileBuffer(company.logoUrl);
+  }
+
   async create(userId: string, dto: CreateCompanyDto): Promise<Company> {
     const existing = await this.prisma.company.findUnique({ where: { ownerId: userId } });
     if (existing) throw new BadRequestException('You already have a company.');

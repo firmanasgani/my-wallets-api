@@ -25,19 +25,19 @@ model User {
   resetPasswordToken        String?
   resetPasswordTokenExpires DateTime?
 
-  accounts              Account[]
-  categories            Category[]
-  transactions          Transaction[]
-  recurringTransactions RecurringTransaction[]
-  logs                  Log[]
-  budgets               Budget[]
-  subscriptions         UserSubscription[]
-  paymentTransactions   PaymentTransaction[]
-  FinancialGoals        FinancialGoal[]
-  conversation          Conversation?
-  emailBlastRecipients  EmailBlastRecipient[]
-  notifications         UserNotification[]
-  deviceTokens          DeviceToken[]
+  accounts                        Account[]
+  categories                      Category[]
+  transactions                    Transaction[]
+  recurringTransactions           RecurringTransaction[]
+  logs                            Log[]
+  budgets                         Budget[]
+  subscriptions                   UserSubscription[]
+  paymentTransactions             PaymentTransaction[]
+  FinancialGoals                  FinancialGoal[]
+  conversation                    Conversation?
+  emailBlastRecipients            EmailBlastRecipient[]
+  notifications                   UserNotification[]
+  deviceTokens                    DeviceToken[]
   notificationBroadcastRecipients NotificationBroadcastRecipient[]
 
   // Business relations
@@ -64,9 +64,9 @@ model SubscriptionPlan {
   createdAt      DateTime @default(now())
   updatedAt      DateTime @updatedAt
 
-  userSubscriptions          UserSubscription[] @relation("CurrentPlan")
-  scheduledForSubscriptions  UserSubscription[] @relation("ScheduledPlan")
-  paymentTransactions        PaymentTransaction[]
+  userSubscriptions         UserSubscription[]   @relation("CurrentPlan")
+  scheduledForSubscriptions UserSubscription[]   @relation("ScheduledPlan")
+  paymentTransactions       PaymentTransaction[]
 }
 
 model UserSubscription {
@@ -241,6 +241,8 @@ enum LogActionType {
   BUSINESS_JOURNAL_CREATE
   BUSINESS_JOURNAL_DELETE
   BUSINESS_INVOICE_OVERDUE
+  BUSINESS_INVOICE_CANCELLED
+  BUSINESS_INVOICE_TEMPLATE_UPDATE
   BUSINESS_REPORT_EXPORT
 
   // Business — Phase 8
@@ -618,6 +620,7 @@ model Company {
   taxConfigs         TaxConfig[]
   taxSuggestionRules TaxSuggestionRule[]
   assets             Asset[]
+  invoiceTemplate    InvoiceTemplate?
 }
 
 model CompanyMember {
@@ -729,6 +732,7 @@ enum InvoiceStatus {
   SENT
   PAID
   OVERDUE
+  CANCELLED
 }
 
 model Invoice {
@@ -752,6 +756,8 @@ model Invoice {
   notes                String?
   sentAt               DateTime?
   paidAt               DateTime?
+  cancelledAt          DateTime?
+  cancelReason         String?
   paymentDate          DateTime?
   paymentCoaId         String?
   paymentMethod        String?
@@ -771,6 +777,60 @@ model Invoice {
 
   @@unique([companyId, invoiceNumber])
   @@index([companyId, status])
+}
+
+enum InvoiceTemplateLayout {
+  CLASSIC
+  MODERN
+  MINIMAL
+}
+
+enum InvoiceFontFamily {
+  SANS
+  SERIF
+  MONO
+}
+
+enum InvoiceLogoPosition {
+  LEFT
+  CENTER
+  RIGHT
+}
+
+enum InvoiceLogoSize {
+  SMALL
+  MEDIUM
+  LARGE
+}
+
+// One customisable invoice template per company. Used for the email body,
+// the downloadable PDF and the live preview in the template editor.
+model InvoiceTemplate {
+  id                 String                @id @default(uuid())
+  companyId          String                @unique
+  company            Company               @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  layout             InvoiceTemplateLayout @default(CLASSIC)
+  primaryColor       String                @default("#4F46E5")
+  accentColor        String                @default("#EEF2FF")
+  backgroundColor    String                @default("#FFFFFF")
+  textColor          String                @default("#1E293B")
+  fontFamily         InvoiceFontFamily     @default(SANS)
+  showLogo           Boolean               @default(true)
+  logoPosition       InvoiceLogoPosition   @default(LEFT)
+  logoSize           InvoiceLogoSize       @default(MEDIUM)
+  title              String                @default("INVOICE")
+  showCompanyAddress Boolean               @default(true)
+  showCompanyContact Boolean               @default(true)
+  showNpwp           Boolean               @default(false)
+  showStatusBadge    Boolean               @default(true)
+  showItemDiscount   Boolean               @default(true)
+  showItemTax        Boolean               @default(true)
+  showBankAccount    Boolean               @default(true)
+  showNotes          Boolean               @default(true)
+  termsText          String?
+  footerText         String?
+  createdAt          DateTime              @default(now())
+  updatedAt          DateTime              @updatedAt
 }
 
 model InvoiceItem {
@@ -1012,16 +1072,16 @@ model Admin {
   createdBy        Admin?  @relation("AdminCreatedBy", fields: [createdByAdminId], references: [id], onDelete: SetNull)
   createdAdmins    Admin[] @relation("AdminCreatedBy")
 
-  approvedPayments PaymentTransaction[] @relation("PaymentApprovedBy")
-  announcements    Announcement[]
-  sentMessages     Message[]            @relation("MessageSenderAdmin")
-  assignedThreads  Conversation[]       @relation("ConversationAssignedAdmin")
-  logs             Log[]
-  emailBlasts      EmailBlast[]
+  approvedPayments       PaymentTransaction[]    @relation("PaymentApprovedBy")
+  announcements          Announcement[]
+  sentMessages           Message[]               @relation("MessageSenderAdmin")
+  assignedThreads        Conversation[]          @relation("ConversationAssignedAdmin")
+  logs                   Log[]
+  emailBlasts            EmailBlast[]
   notifications          AdminNotification[]
   notificationBroadcasts NotificationBroadcast[]
-  payfestConfigUpdates   PayfestConfig[]           @relation("PayfestConfigUpdatedBy")
-  payfestMethodToggles   PayfestDisabledMethod[]    @relation("PayfestMethodDisabledBy")
+  payfestConfigUpdates   PayfestConfig[]         @relation("PayfestConfigUpdatedBy")
+  payfestMethodToggles   PayfestDisabledMethod[] @relation("PayfestMethodDisabledBy")
 }
 
 model Announcement {
@@ -1150,16 +1210,16 @@ enum NotificationType {
 }
 
 model UserNotification {
-  id        String            @id @default(uuid())
+  id        String           @id @default(uuid())
   userId    String
-  user      User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user      User             @relation(fields: [userId], references: [id], onDelete: Cascade)
   type      NotificationType
   title     String
   body      String
   data      Json?
-  isRead    Boolean           @default(false)
+  isRead    Boolean          @default(false)
   readAt    DateTime?
-  createdAt DateTime          @default(now())
+  createdAt DateTime         @default(now())
 
   deliveries UserNotificationDelivery[]
 
@@ -1242,22 +1302,22 @@ enum NotificationBroadcastTargetType {
 }
 
 model NotificationBroadcast {
-  id               String                           @id @default(uuid())
+  id               String                          @id @default(uuid())
   title            String
   body             String
   data             Json?
   targetType       NotificationBroadcastTargetType
   status           NotificationBroadcastStatus     @default(DRAFT)
   scheduledAt      DateTime?
-  totalRecipients  Int                              @default(0)
-  sentCount        Int                              @default(0)
-  failedCount      Int                              @default(0)
+  totalRecipients  Int                             @default(0)
+  sentCount        Int                             @default(0)
+  failedCount      Int                             @default(0)
   errorMessage     String?
   sentAt           DateTime?
   createdByAdminId String
-  createdBy        Admin                            @relation(fields: [createdByAdminId], references: [id])
-  createdAt        DateTime                         @default(now())
-  updatedAt        DateTime                         @updatedAt
+  createdBy        Admin                           @relation(fields: [createdByAdminId], references: [id])
+  createdAt        DateTime                        @default(now())
+  updatedAt        DateTime                        @updatedAt
 
   recipients NotificationBroadcastRecipient[]
 }
@@ -1269,11 +1329,11 @@ enum NotificationBroadcastRecipientStatus {
 }
 
 model NotificationBroadcastRecipient {
-  id                      String                                @id @default(uuid())
+  id                      String                               @id @default(uuid())
   notificationBroadcastId String
-  notificationBroadcast   NotificationBroadcast                 @relation(fields: [notificationBroadcastId], references: [id], onDelete: Cascade)
+  notificationBroadcast   NotificationBroadcast                @relation(fields: [notificationBroadcastId], references: [id], onDelete: Cascade)
   userId                  String
-  user                    User                                  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user                    User                                 @relation(fields: [userId], references: [id], onDelete: Cascade)
   userNotificationId      String?
   status                  NotificationBroadcastRecipientStatus @default(PENDING)
   sentAt                  DateTime?
