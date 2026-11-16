@@ -2,6 +2,8 @@ import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
+  HttpException,
+  HttpStatus,
   Injectable,
   InternalServerErrorException,
   Logger,
@@ -23,13 +25,21 @@ import { LogsService } from 'src/logs/logs.service';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { ChangePasswordDto } from './dto/change-password.dto';
 import { MinioService } from 'src/common/minio/minio.service';
-import { randomUUID } from 'crypto';
+import { randomInt, randomUUID } from 'crypto';
 import { Multer } from 'multer';
 import { Resend } from 'resend';
 import { ForgotPasswordDto } from './dto/forgot-password.dto';
 import { VerifyOtpDto } from './dto/verify-otp.dto';
 import { ResetPasswordDto } from './dto/reset-password.dto';
 import { ConfigService } from '@nestjs/config';
+import { isDemoEmail } from 'src/common/demo-account';
+import { PremiumPromoService } from 'src/subscriptions/promo/premium-promo.service';
+import {
+  evaluateOtpRequest,
+  OTP_COOLDOWN_MS,
+  OTP_MAX_FAILED_ATTEMPTS,
+  otpLimitMessage,
+} from './password-reset-limits';
 import { JwtPayload } from './interfaces/jwt-payload.interface';
 import { RefreshTokenResult } from './interfaces/refresh-token-result.interface';
 import { SignOptions } from 'jsonwebtoken';
@@ -37,7 +47,6 @@ import { SignOptions } from 'jsonwebtoken';
 @Injectable()
 export class AuthService {
   // In-memory store for OTP rate limiting: email -> timestamp of last request
-  private otpRequestTimeStore = new Map<string, number>();
 
   constructor(
     private usersService: UsersService,
@@ -46,6 +55,7 @@ export class AuthService {
     private logsService: LogsService,
     private minioService: MinioService,
     private configService: ConfigService,
+    private premiumPromoService: PremiumPromoService,
   ) {}
 
   async register(
@@ -125,6 +135,16 @@ export class AuthService {
           return newUser;
         },
       );
+
+      // "Premium gratis 3 bulan pertama" — never block signup on it; the
+      // daily promo cron retries anyone this misses.
+      try {
+        await this.premiumPromoService.grantToUser(newUserAndCategories.id);
+      } catch (error) {
+        Logger.warn(
+          `Premium promo grant failed for ${newUserAndCategories.id}: ${String(error)}`,
+        );
+      }
 
       try {
         await this.logsService.create({
@@ -791,49 +811,45 @@ export class AuthService {
       return { message: 'If the email is registered, an OTP has been sent.' };
     }
 
-    if (email == 'demo@firmanasgani.id') {
+    if (isDemoEmail(email)) {
       throw new BadRequestException(
         'This account is for demo purposes only. Cannot use forgot password feature.',
       );
     }
 
-    // Rate Limiting (In-memory, 1 request per 1 minute)
-    const now = Date.now();
-    const lastRequestTime = this.otpRequestTimeStore.get(email);
-    const cooldownPeriod = 60 * 1000; // 1 minute in milliseconds
-
-    if (lastRequestTime && now - lastRequestTime < cooldownPeriod) {
-      const waitTimeMath = Math.ceil(
-        (cooldownPeriod - (now - lastRequestTime)) / 1000,
-      );
-      throw new BadRequestException(
-        `Harap tunggu ${waitTimeMath} detik sebelum meminta OTP baru.`,
+    // Per-account limits: 1 OTP / minute and max 5 OTP emails / hour.
+    // Persisted on the user row so restarts don't reset them.
+    const now = new Date();
+    const decision = evaluateOtpRequest(user, now);
+    if (!decision.allowed) {
+      throw new HttpException(
+        otpLimitMessage(decision.reason, decision.retryAfterSeconds),
+        HttpStatus.TOO_MANY_REQUESTS,
       );
     }
 
-    // Update last request time
-    this.otpRequestTimeStore.set(email, now);
+    const otp = randomInt(100000, 1000000).toString();
+    const expires = new Date(now.getTime() + 5 * 60 * 1000); // 5 minutes expiry
 
-    // Cleanup old entries (optional, to prevent memory leak long-term)
-    if (this.otpRequestTimeStore.size > 1000) {
-      for (const [key, time] of this.otpRequestTimeStore.entries()) {
-        if (now - time > cooldownPeriod) {
-          this.otpRequestTimeStore.delete(key);
-        }
-      }
-    }
-
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
-    const expires = new Date();
-    expires.setMinutes(expires.getMinutes() + 5); // 5 minutes expiry
-
-    await this.prisma.user.update({
-      where: { id: user.id },
+    // Optimistic guard: only one of several concurrent requests can claim
+    // this slot (the row must still have the sentAt value we evaluated).
+    const claimed = await this.prisma.user.updateMany({
+      where: { id: user.id, resetPasswordOtpSentAt: user.resetPasswordOtpSentAt },
       data: {
         resetPasswordOtp: otp,
         resetPasswordOtpExpires: expires,
+        resetPasswordOtpSentAt: now,
+        resetPasswordOtpWindowStart: decision.next.windowStart,
+        resetPasswordOtpRequestCount: decision.next.requestCount,
+        resetPasswordOtpFailedAttempts: 0,
       },
     });
+    if (claimed.count === 0) {
+      throw new HttpException(
+        otpLimitMessage('COOLDOWN', Math.ceil(OTP_COOLDOWN_MS / 1000)),
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
 
     const resend = new Resend(process.env.RESEND_API_KEY);
     const fromAddress = (
@@ -983,7 +999,7 @@ export class AuthService {
     const { email, otp } = verifyOtpDto;
     const user = await this.prisma.user.findUnique({ where: { email } });
 
-    if (!user || user.resetPasswordOtp !== otp) {
+    if (!user || !user.resetPasswordOtp) {
       throw new BadRequestException('Invalid OTP');
     }
 
@@ -992,6 +1008,28 @@ export class AuthService {
       new Date() > user.resetPasswordOtpExpires
     ) {
       throw new BadRequestException('OTP has expired');
+    }
+
+    if (user.resetPasswordOtp !== otp) {
+      // Count wrong guesses; burn the OTP after too many so a 6-digit code
+      // can't be brute-forced within its 5-minute lifetime.
+      const attempts = user.resetPasswordOtpFailedAttempts + 1;
+      const burned = attempts >= OTP_MAX_FAILED_ATTEMPTS;
+      await this.prisma.user.update({
+        where: { id: user.id },
+        data: burned
+          ? {
+              resetPasswordOtp: null,
+              resetPasswordOtpExpires: null,
+              resetPasswordOtpFailedAttempts: 0,
+            }
+          : { resetPasswordOtpFailedAttempts: attempts },
+      });
+      throw new BadRequestException(
+        burned
+          ? 'Terlalu banyak percobaan OTP yang salah. Silakan minta OTP baru.'
+          : 'Invalid OTP',
+      );
     }
 
     const token = randomUUID();
@@ -1003,6 +1041,7 @@ export class AuthService {
       data: {
         resetPasswordOtp: null,
         resetPasswordOtpExpires: null,
+        resetPasswordOtpFailedAttempts: 0,
         resetPasswordToken: token,
         resetPasswordTokenExpires: expires,
       },

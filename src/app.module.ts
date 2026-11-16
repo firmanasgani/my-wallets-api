@@ -7,6 +7,7 @@ import { UsersModule } from './users/users.module';
 import { AuthModule } from './auth/auth.module';
 import { ConfigModule } from '@nestjs/config';
 import { ScheduleModule } from '@nestjs/schedule';
+import { DemoModule } from './demo/demo.module';
 import { AccountsModule } from './accounts/accounts.module';
 import { LogsModule } from './logs/logs.module';
 import { CategoriesModule } from './categories/categories.module';
@@ -55,6 +56,7 @@ import { NotificationsCronModule } from './notifications/delivery/notifications-
     ChatModule,
     NotificationsModule,
     NotificationsCronModule,
+    DemoModule,
   ],
   controllers: [AppController],
   providers: [

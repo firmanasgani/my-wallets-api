@@ -20,10 +20,18 @@ model User {
   createdAt         DateTime  @default(now())
   updatedAt         DateTime  @updatedAt
 
-  resetPasswordOtp          String?
-  resetPasswordOtpExpires   DateTime?
-  resetPasswordToken        String?
-  resetPasswordTokenExpires DateTime?
+  resetPasswordOtp               String?
+  resetPasswordOtpExpires        DateTime?
+  resetPasswordToken             String?
+  resetPasswordTokenExpires      DateTime?
+  // Forgot-password abuse protection (persisted so limits survive restarts)
+  resetPasswordOtpSentAt         DateTime?
+  resetPasswordOtpWindowStart    DateTime?
+  resetPasswordOtpRequestCount   Int       @default(0)
+  resetPasswordOtpFailedAttempts Int       @default(0)
+
+  // "Premium gratis 3 bulan pertama" promo — set once, never granted twice
+  premiumPromoGrantedAt DateTime?
 
   accounts                        Account[]
   categories                      Category[]
@@ -220,6 +228,8 @@ enum LogActionType {
   TRANSACTION_DELETE
   SUBSCRIPTION_CHECKOUT
   SUBSCRIPTION_WEBHOOK
+  SUBSCRIPTION_PROMO_GRANTED
+  DEMO_DATA_CLEANUP
   PAYMENT_SUCCESS
   PAYMENT_FAILED
   SUBSCRIPTION_DOWNGRADE_SCHEDULED

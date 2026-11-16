@@ -1,3 +1,4 @@
+import { PromoModule } from '../subscriptions/promo/promo.module';
 import { Module } from '@nestjs/common';
 import { AuthService } from './auth.service';
 import { AuthController } from './auth.controller';
@@ -12,6 +13,7 @@ import { MinioModule } from 'src/common/minio/minio.module';
   imports: [
     UsersModule,
     MinioModule,
+    PromoModule,
     PassportModule.register({ defaultStrategy: 'jwt' }),
     JwtModule.registerAsync({
       imports: [ConfigModule],

@@ -6,6 +6,7 @@ import {
   InternalServerErrorException,
 } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
+import { PREMIUM_PROMO_PLAN_CODE } from './promo/premium-promo.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { ConfigService } from '@nestjs/config';
 import { LogsService } from '../logs/logs.service';
@@ -122,6 +123,14 @@ export class SubscriptionsService {
     paymentMethodCode?: string,
   ) {
     const plan = await this.getPlanByCode(planCode);
+    // Promo / member / retired plans are never sold directly.
+    if (
+      !plan.isActive ||
+      plan.code === PREMIUM_PROMO_PLAN_CODE ||
+      plan.code === 'BUSINESS_MEMBER'
+    ) {
+      throw new BadRequestException('This plan cannot be purchased.');
+    }
     const user = await this.prisma.user.findUnique({ where: { id: userId } });
     if (!user) throw new NotFoundException('User not found');
 
@@ -1116,6 +1125,11 @@ export class SubscriptionsService {
     if (!active) {
       throw new BadRequestException('You are already on the Free plan.');
     }
+    if (active.plan.code === PREMIUM_PROMO_PLAN_CODE) {
+      throw new BadRequestException(
+        'Promo Premium gratis akan berakhir otomatis dan akun kembali ke paket Gratis — tidak perlu dibatalkan.',
+      );
+    }
     if (Number(targetPlan.price) >= Number(active.plan.price)) {
       throw new BadRequestException(
         'You can only downgrade to a lower-tier plan.',
@@ -1463,20 +1477,17 @@ export class SubscriptionsService {
       now.getMonth(),
       now.getDate(),
     );
-    const startOfYesterday = new Date(startOfToday);
-    startOfYesterday.setDate(startOfYesterday.getDate() - 1);
 
     this.logger.log(
-      `[ExpireSubscriptions] Running at ${now.toISOString()}. Checking endDate in range [${startOfYesterday.toISOString()}, ${startOfToday.toISOString()})`,
+      `[ExpireSubscriptions] Running at ${now.toISOString()}. Expiring ACTIVE subscriptions with endDate before ${startOfToday.toISOString()}`,
     );
 
     const expired = await this.prisma.userSubscription.findMany({
       where: {
         status: SubscriptionStatus.ACTIVE,
-        endDate: {
-          gte: startOfYesterday,
-          lt: startOfToday,
-        },
+        // Everything past due, not just "ended yesterday": if this job ever
+        // misses a night, overdue subscriptions must still expire.
+        endDate: { lt: startOfToday },
       },
       include: { scheduledPlan: true },
     });

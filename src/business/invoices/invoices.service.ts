@@ -20,6 +20,7 @@ import {
   toInvoiceEmailData,
 } from './invoice-email.template';
 import { InvoiceTemplateService } from './template/invoice-template.service';
+import { isDemoEmail } from '../../common/demo-account';
 import { CancelInvoiceDto } from './dto/update-invoice-template.dto';
 
 const EMAIL_COOLDOWN_MS = 10 * 60 * 1000; // 10 menit
@@ -54,7 +55,7 @@ export class InvoicesService {
   ) {}
 
   private isDemoEmail(email: string | null | undefined) {
-    return email?.toLowerCase() === 'demo@firmanasgani.id';
+    return isDemoEmail(email);
   }
 
   /**

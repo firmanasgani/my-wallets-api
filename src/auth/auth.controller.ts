@@ -1,3 +1,4 @@
+import { Throttle } from '@nestjs/throttler';
 import {
   Controller,
   Post,
@@ -187,6 +188,8 @@ export class AuthController {
   }
 
   @Public()
+  // Per-IP: 5 requests / 15 minutes (on top of the global limit)
+  @Throttle({ default: { limit: 5, ttl: 15 * 60 * 1000 } })
   @Post('forgot-password')
   @HttpCode(HttpStatus.OK)
   async forgotPassword(@Body() forgotPasswordDto: ForgotPasswordDto) {
@@ -194,6 +197,8 @@ export class AuthController {
   }
 
   @Public()
+  // Per-IP: 10 requests / 15 minutes (on top of the global limit)
+  @Throttle({ default: { limit: 10, ttl: 15 * 60 * 1000 } })
   @Post('verify-otp')
   @HttpCode(HttpStatus.OK)
   async verifyOtp(@Body() verifyOtpDto: VerifyOtpDto) {
@@ -201,6 +206,8 @@ export class AuthController {
   }
 
   @Public()
+  // Per-IP: 10 requests / 15 minutes (on top of the global limit)
+  @Throttle({ default: { limit: 10, ttl: 15 * 60 * 1000 } })
   @Post('reset-password')
   @HttpCode(HttpStatus.OK)
   async resetPassword(@Body() resetPasswordDto: ResetPasswordDto) {

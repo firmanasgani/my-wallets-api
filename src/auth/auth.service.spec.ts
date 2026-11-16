@@ -28,6 +28,7 @@ describe('AuthService refresh tokens', () => {
     {} as any,
     {} as any,
     configService,
+    {} as any,
   );
 
   beforeEach(() => {
