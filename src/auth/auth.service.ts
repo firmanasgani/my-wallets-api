@@ -763,6 +763,13 @@ export class AuthService {
     }
 
     const activeSubscription = user.subscriptions[0];
+    const nextPaidSubscription = activeSubscription?.endDate
+      ? await this.prisma.userSubscription.findFirst({
+          where: { userId, status: SubscriptionStatus.SCHEDULED },
+          orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+          select: { plan: { select: { code: true, name: true } } },
+        })
+      : null;
     let daysRemaining: number | null = null;
     if (activeSubscription?.endDate) {
       const diff =
@@ -797,6 +804,13 @@ export class AuthService {
             daysRemaining,
             scheduledPlanCode: activeSubscription.scheduledPlan?.code ?? null,
             scheduledPlanName: activeSubscription.scheduledPlan?.name ?? null,
+            nextPaidPlan: nextPaidSubscription
+              ? {
+                  code: nextPaidSubscription.plan.code,
+                  name: nextPaidSubscription.plan.name,
+                  effectiveDate: activeSubscription.endDate,
+                }
+              : null,
           }
         : null,
     };

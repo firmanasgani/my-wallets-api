@@ -92,10 +92,12 @@ model UserSubscription {
   updatedAt          DateTime           @updatedAt
 
   @@index([userId, status])
+  @@index([status, endDate])
 }
 
 enum SubscriptionStatus {
   ACTIVE
+  SCHEDULED
   EXPIRED
   CANCELLED
 }

@@ -49,6 +49,12 @@ function mapPayfestStatus(
   }
 }
 
+function planTier(code: string): number {
+  if (code.startsWith('BUSINESS_') && code !== 'BUSINESS_MEMBER') return 2;
+  if (code.startsWith('PREMIUM_')) return 1;
+  return 0;
+}
+
 @Injectable()
 export class SubscriptionsService {
   private readonly logger = new Logger(SubscriptionsService.name);
@@ -652,7 +658,11 @@ export class SubscriptionsService {
       }
 
       const nextStatus = mapPayfestStatus(status);
-      if (!nextStatus || payment.status === nextStatus) {
+      if (
+        !nextStatus ||
+        payment.status === PaymentStatus.SUCCESS ||
+        payment.status === nextStatus
+      ) {
         // Unmapped status (e.g. refund variants, not modeled on this
         // subscription yet) or already processed — no-op either way.
         await this.logPayfestWebhook({
@@ -666,19 +676,21 @@ export class SubscriptionsService {
         return { status: 'ok' };
       }
 
-      await this.prisma.paymentTransaction.update({
-        where: { id: payment.id },
-        data: { status: nextStatus },
-      });
-
       if (nextStatus === PaymentStatus.SUCCESS) {
         await this.activateSubscriptionForPayment({
           userId: payment.userId,
           plan: payment.plan,
           paymentId: payment.id,
-          description: `Payment success for order ${orderId} (Payfest). Plan upgraded to ${payment.plan.name}`,
+          description: `Payment success for order ${orderId} (Payfest).`,
+          settlePayfestPayment: true,
         });
       } else {
+        const updated = await this.prisma.paymentTransaction.updateMany({
+          where: { id: payment.id, status: { not: PaymentStatus.SUCCESS } },
+          data: { status: nextStatus },
+        });
+        if (!updated.count) return { status: 'ok' };
+
         await this.logsService.create({
           userId: payment.userId,
           actionType: LogActionType.PAYMENT_FAILED,
@@ -1029,83 +1041,120 @@ export class SubscriptionsService {
     return map[durationMonths] ?? durationMonths * 30;
   }
 
-  /**
-   * Shared by the Midtrans webhook, the recurring-notification handler, and
-   * the manual-payment admin-approval flow — all three activate a
-   * subscription the same way, so the transaction lives in one place.
-   *
-   * If the user already has time left on an active subscription, the new
-   * period is added on top of the existing endDate instead of resetting to
-   * now — this is what makes "renew" (same plan) and "upgrade" (different
-   * plan) extend rather than discard remaining time. No proration is
-   * applied either way.
-   */
+  // Serialize fulfillment and expiration for the same user's subscription.
+  private async lockSubscriptionOwner(
+    tx: Prisma.TransactionClient,
+    userId: string,
+  ) {
+    await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${userId} FOR UPDATE`;
+  }
+
   private async activateSubscriptionForPayment(params: {
     userId: string;
     plan: SubscriptionPlan;
     paymentId: string;
     description: string;
+    settlePayfestPayment?: boolean;
   }) {
-    const { userId, plan, paymentId, description } = params;
-    const now = new Date();
+    const { userId, plan, paymentId, description, settlePayfestPayment } =
+      params;
 
-    const existingActive = await this.prisma.userSubscription.findFirst({
-      where: { userId, status: SubscriptionStatus.ACTIVE },
-      orderBy: { createdAt: 'desc' },
-    });
+    const result = await this.prisma.$transaction(async (tx) => {
+      await this.lockSubscriptionOwner(tx, userId);
 
-    const baseDate =
-      existingActive?.endDate && existingActive.endDate > now
-        ? existingActive.endDate
-        : now;
-    const durationDays = this.getDurationDays(plan.durationMonths);
-    const endDate = durationDays
-      ? new Date(baseDate.getTime() + durationDays * 24 * 60 * 60 * 1000)
-      : null;
+      if (settlePayfestPayment) {
+        const settled = await tx.paymentTransaction.updateMany({
+          where: { id: paymentId, status: { not: PaymentStatus.SUCCESS } },
+          data: { status: PaymentStatus.SUCCESS },
+        });
+        if (!settled.count) return null;
+      } else {
+        const fulfilled = await tx.log.findFirst({
+          where: {
+            actionType: LogActionType.PAYMENT_SUCCESS,
+            entityType: 'PaymentTransaction',
+            entityId: paymentId,
+          },
+          select: { id: true },
+        });
+        if (fulfilled) return null;
+      }
 
-    await this.prisma.$transaction([
-      this.prisma.userSubscription.updateMany({
+      const now = new Date();
+      const active = await tx.userSubscription.findFirst({
         where: { userId, status: SubscriptionStatus.ACTIVE },
-        data: { status: SubscriptionStatus.EXPIRED },
-      }),
-      this.prisma.userSubscription.create({
+        orderBy: { createdAt: 'desc' },
+        include: { plan: true },
+      });
+      const remainingUntil =
+        active?.endDate && active.endDate > now ? active.endDate : null;
+      const durationDays = this.getDurationDays(plan.durationMonths);
+      const isDowngrade = !!(
+        active &&
+        remainingUntil &&
+        durationDays &&
+        planTier(plan.code) < planTier(active.plan.code)
+      );
+      const baseDate = remainingUntil ?? now;
+      const endDate = durationDays
+        ? new Date(baseDate.getTime() + durationDays * 24 * 60 * 60 * 1000)
+        : null;
+
+      if (isDowngrade) {
+        // The purchase supersedes the previous unpaid plan change.
+        if (active.scheduledPlanId) {
+          await tx.userSubscription.update({
+            where: { id: active.id },
+            data: { scheduledPlanId: null },
+          });
+        }
+      } else {
+        await tx.userSubscription.updateMany({
+          where: { userId, status: SubscriptionStatus.ACTIVE },
+          data: { status: SubscriptionStatus.EXPIRED },
+        });
+      }
+      await tx.userSubscription.create({
         data: {
           userId,
           subscriptionPlanId: plan.id,
-          status: SubscriptionStatus.ACTIVE,
-          startDate: now,
+          status: isDowngrade
+            ? SubscriptionStatus.SCHEDULED
+            : SubscriptionStatus.ACTIVE,
+          startDate: isDowngrade ? baseDate : now,
           endDate,
-          // scheduledPlanId intentionally left unset: a fresh payment
-          // clears any previously scheduled downgrade/cancel.
         },
-      }),
-      this.prisma.log.create({
+      });
+      const message = isDowngrade
+        ? `${plan.name} will start after your current subscription and any earlier scheduled purchases end.`
+        : `Your payment was successful. Plan activated: ${plan.name}.`;
+      await tx.log.create({
         data: {
           userId,
           actionType: LogActionType.PAYMENT_SUCCESS,
           entityType: 'PaymentTransaction',
           entityId: paymentId,
-          description,
-          details: { paymentId, planCode: plan.code },
+          description: isDowngrade ? message : description,
+          details: { paymentId, planCode: plan.code, scheduled: isDowngrade },
         },
-      }),
-    ]);
+      });
 
-    // Single choke point for every successful payment path (Midtrans
-    // webhook, recurring charge, manual admin approval), so this fires
-    // exactly once per activation instead of being duplicated per caller.
+      return { message, isDowngrade };
+    });
+    if (!result) return;
+
     await this.userNotificationsService.create({
       userId,
       type: NotificationType.PAYMENT_SUCCESS,
       title: 'Payment successful',
-      body: `Your payment was successful. Plan upgraded to ${plan.name}.`,
+      body: result.message,
       data: { paymentId, planCode: plan.code },
     });
 
     await this.adminNotificationsService.fanOutToAllActiveAdmins({
       type: NotificationType.PAYMENT_SUCCESS,
       title: 'Payment received',
-      body: description,
+      body: result.isDowngrade ? result.message : description,
       data: { paymentId, userId, planCode: plan.code },
     });
   }
@@ -1130,7 +1179,14 @@ export class SubscriptionsService {
         'Promo Premium gratis akan berakhir otomatis dan akun kembali ke paket Gratis — tidak perlu dibatalkan.',
       );
     }
-    if (Number(targetPlan.price) >= Number(active.plan.price)) {
+    if (
+      !active.endDate ||
+      active.endDate <= new Date() ||
+      !targetPlan.isActive ||
+      targetPlan.code === PREMIUM_PROMO_PLAN_CODE ||
+      targetPlan.code === 'BUSINESS_MEMBER' ||
+      planTier(targetPlan.code) >= planTier(active.plan.code)
+    ) {
       throw new BadRequestException(
         'You can only downgrade to a lower-tier plan.',
       );
@@ -1469,79 +1525,98 @@ export class SubscriptionsService {
     );
   }
 
-  @Cron('0 1 * * *')
+  @Cron('* * * * *', { waitForCompletion: true })
   async expireSubscriptions() {
     const now = new Date();
-    const startOfToday = new Date(
-      now.getFullYear(),
-      now.getMonth(),
-      now.getDate(),
-    );
-
-    this.logger.log(
-      `[ExpireSubscriptions] Running at ${now.toISOString()}. Expiring ACTIVE subscriptions with endDate before ${startOfToday.toISOString()}`,
-    );
-
-    const expired = await this.prisma.userSubscription.findMany({
+    const candidates = await this.prisma.userSubscription.findMany({
       where: {
-        status: SubscriptionStatus.ACTIVE,
-        // Everything past due, not just "ended yesterday": if this job ever
-        // misses a night, overdue subscriptions must still expire.
-        endDate: { lt: startOfToday },
+        OR: [
+          { status: SubscriptionStatus.ACTIVE, endDate: { lte: now } },
+          {
+            status: SubscriptionStatus.SCHEDULED,
+            user: {
+              subscriptions: { none: { status: SubscriptionStatus.ACTIVE } },
+            },
+          },
+        ],
       },
-      include: { scheduledPlan: true },
+      select: { userId: true },
+      distinct: ['userId'],
     });
 
-    if (expired.length === 0) {
-      this.logger.log('[ExpireSubscriptions] No subscriptions to expire.');
-      return;
-    }
+    for (const { userId } of candidates) {
+      await this.prisma.$transaction(async (tx) => {
+        await this.lockSubscriptionOwner(tx, userId);
+        const active = await tx.userSubscription.findFirst({
+          where: { userId, status: SubscriptionStatus.ACTIVE },
+          include: { scheduledPlan: true },
+          orderBy: { createdAt: 'desc' },
+        });
+        if (active && (!active.endDate || active.endDate > now)) return;
 
-    for (const sub of expired) {
-      const ops: Prisma.PrismaPromise<any>[] = [
-        this.prisma.userSubscription.update({
-          where: { id: sub.id },
-          data: { status: SubscriptionStatus.EXPIRED },
-        }),
-      ];
+        const queued = await tx.userSubscription.findFirst({
+          where: { userId, status: SubscriptionStatus.SCHEDULED },
+          orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+        });
+        if (!active && !queued) return;
 
-      // A scheduled downgrade to a paid plan starts a fresh cycle now; a
-      // scheduled downgrade to FREE (or no schedule at all) needs no new
-      // row — "no active subscription" already means Free everywhere else.
-      if (sub.scheduledPlan && sub.scheduledPlan.code !== 'FREE') {
-        const durationDays = this.getDurationDays(
-          sub.scheduledPlan.durationMonths,
-        );
-        ops.push(
-          this.prisma.userSubscription.create({
+        if (active) {
+          await tx.userSubscription.update({
+            where: { id: active.id },
+            data: { status: SubscriptionStatus.EXPIRED },
+          });
+        }
+
+        if (queued) {
+          const duration = queued.endDate
+            ? queued.endDate.getTime() - queued.startDate.getTime()
+            : null;
+          await tx.userSubscription.update({
+            where: { id: queued.id },
             data: {
-              userId: sub.userId,
-              subscriptionPlanId: sub.scheduledPlan.id,
               status: SubscriptionStatus.ACTIVE,
               startDate: now,
-              endDate: durationDays
-                ? new Date(now.getTime() + durationDays * 24 * 60 * 60 * 1000)
+              endDate:
+                duration === null ? null : new Date(now.getTime() + duration),
+              scheduledPlanId: active?.scheduledPlanId ?? null,
+            },
+          });
+        } else if (
+          active?.scheduledPlan &&
+          active.scheduledPlan.code !== 'FREE'
+        ) {
+          const days = this.getDurationDays(
+            active.scheduledPlan.durationMonths,
+          );
+          await tx.userSubscription.create({
+            data: {
+              userId,
+              subscriptionPlanId: active.scheduledPlan.id,
+              status: SubscriptionStatus.ACTIVE,
+              startDate: now,
+              endDate: days
+                ? new Date(now.getTime() + days * 24 * 60 * 60 * 1000)
                 : null,
             },
-          }),
-        );
-      }
+          });
+        }
 
-      await this.prisma.$transaction(ops);
-
-      await this.logsService.create({
-        userId: sub.userId,
-        actionType: LogActionType.SUBSCRIPTION_WEBHOOK,
-        entityType: 'UserSubscription',
-        entityId: sub.id,
-        description: 'Subscription expired automatically via scheduled job.',
-        details: { scheduledPlanCode: sub.scheduledPlan?.code ?? null },
+        if (active) {
+          await tx.log.create({
+            data: {
+              userId,
+              actionType: LogActionType.SUBSCRIPTION_WEBHOOK,
+              entityType: 'UserSubscription',
+              entityId: active.id,
+              description:
+                'Subscription expired automatically via scheduled job.',
+              details: {
+                scheduledPlanCode: active.scheduledPlan?.code ?? null,
+              },
+            },
+          });
+        }
       });
     }
-
-    const ids = expired.map((s) => s.id);
-    this.logger.log(
-      `[ExpireSubscriptions] Expired ${ids.length} subscription(s): ${ids.join(', ')}`,
-    );
   }
 }
