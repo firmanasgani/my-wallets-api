@@ -13,7 +13,11 @@ import { Server, Socket } from 'socket.io';
 import { MessageSenderType } from '@prisma/client';
 import { UsersService } from 'src/users/users.service';
 import { AdminsService } from 'src/admin/admins/admins.service';
-import { ChatService, redactSenderAdmin } from './chat.service';
+import {
+  ChatRateLimitError,
+  ChatService,
+  redactSenderAdmin,
+} from './chat.service';
 import { SendMessageDto } from './dto/send-message.dto';
 
 interface ChatActor {
@@ -91,21 +95,30 @@ export class ChatGateway implements OnGatewayInit {
       return;
     }
 
-    const message =
-      actor.type === 'user'
-        ? await this.chatService.sendMessageAsUser(
-            actor.id,
-            dto.content,
-            dto.attachmentUrl,
-          )
-        : await this.chatService.sendMessageAsAdmin(
-            actor.id,
-            dto.conversationId!,
-            dto.content,
-            dto.attachmentUrl,
-          );
+    try {
+      const message =
+        actor.type === 'user'
+          ? await this.chatService.sendMessageAsUser(
+              actor.id,
+              dto.content,
+              dto.attachmentUrl,
+            )
+          : await this.chatService.sendMessageAsAdmin(
+              actor.id,
+              dto.conversationId!,
+              dto.content,
+              dto.attachmentUrl,
+            );
 
-    await this.broadcastNewMessage(message);
+      await this.broadcastNewMessage(message);
+    } catch (error) {
+      if (!(error instanceof ChatRateLimitError)) throw error;
+      client.emit('error', {
+        code: 'CHAT_RATE_LIMITED',
+        message: error.message,
+        retryAfterSeconds: error.retryAfterSeconds,
+      });
+    }
   }
 
   /**

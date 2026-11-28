@@ -5,12 +5,21 @@ import {
   Message,
   Admin,
   NotificationType,
+  Prisma,
 } from '@prisma/client';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { UserNotificationsService } from 'src/notifications/user-notifications/user-notifications.service';
 import { AdminNotificationsService } from 'src/notifications/admin-notifications/admin-notifications.service';
 
 const NOTIFICATION_PREVIEW_LENGTH = 200;
+const USER_MESSAGE_LIMIT = 5;
+const USER_MESSAGE_WINDOW_MS = 5 * 60 * 1000;
+
+export class ChatRateLimitError extends Error {
+  constructor(readonly retryAfterSeconds: number) {
+    super('You can send up to 5 live chat messages every 5 minutes.');
+  }
+}
 
 function previewContent(content: string): string {
   return content.length > NOTIFICATION_PREVIEW_LENGTH
@@ -108,26 +117,57 @@ export class ChatService {
   ) {
     const conversation = await this.getOrCreateConversationForUser(userId);
 
-    const message = await this.prisma.message.create({
-      data: {
-        conversationId: conversation.id,
-        senderType: MessageSenderType.USER,
-        senderUserId: userId,
-        content,
-        attachmentUrl,
-      },
-      include: {
-        senderAdmin: { select: { id: true, username: true, fullName: true } },
-      },
-    });
+    const message = await this.prisma.$transaction(
+      async (tx) => {
+        // Each user has one conversation. Serialize sends across sockets
+        // and server instances before checking the rolling window.
+        await tx.$queryRaw`
+          SELECT id FROM "Conversation" WHERE id = ${conversation.id} FOR UPDATE
+        `;
+        const now = new Date();
+        const recent = await tx.message.findMany({
+          where: {
+            conversationId: conversation.id,
+            senderType: MessageSenderType.USER,
+            createdAt: { gt: new Date(now.getTime() - USER_MESSAGE_WINDOW_MS) },
+          },
+          orderBy: { createdAt: 'desc' },
+          take: USER_MESSAGE_LIMIT,
+          select: { createdAt: true },
+        });
+        if (recent.length === USER_MESSAGE_LIMIT) {
+          const oldest = recent[USER_MESSAGE_LIMIT - 1].createdAt;
+          const waitMs =
+            oldest.getTime() + USER_MESSAGE_WINDOW_MS - now.getTime();
+          throw new ChatRateLimitError(Math.ceil(waitMs / 1000));
+        }
 
-    await this.prisma.conversation.update({
-      where: { id: conversation.id },
-      data: {
-        lastMessageAt: message.createdAt,
-        status: ConversationStatus.OPEN,
+        const sent = await tx.message.create({
+          data: {
+            conversationId: conversation.id,
+            senderType: MessageSenderType.USER,
+            senderUserId: userId,
+            content,
+            attachmentUrl,
+            createdAt: now,
+          },
+          include: {
+            senderAdmin: {
+              select: { id: true, username: true, fullName: true },
+            },
+          },
+        });
+        await tx.conversation.update({
+          where: { id: conversation.id },
+          data: {
+            lastMessageAt: sent.createdAt,
+            status: ConversationStatus.OPEN,
+          },
+        });
+        return sent;
       },
-    });
+      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
+    );
 
     await this.adminNotificationsService.fanOutToAllActiveAdmins({
       type: NotificationType.CHAT_MESSAGE,
