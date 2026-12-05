@@ -50,6 +50,7 @@ describe('paid subscription downgrade', () => {
         $transaction: jest.fn((run) => run(tx)),
       };
       const notifications = { create: jest.fn() };
+      const promo = { grantToUser: jest.fn() };
       const service = new SubscriptionsService(
         prisma as never,
         {} as never,
@@ -58,6 +59,7 @@ describe('paid subscription downgrade', () => {
         notifications as never,
         { fanOutToAllActiveAdmins: jest.fn() } as never,
         { verifyWebhookSignature: jest.fn().mockResolvedValue(true) } as never,
+        promo as never,
       );
 
       const webhook = JSON.stringify({
@@ -99,6 +101,7 @@ describe('paid subscription downgrade', () => {
           scheduledPlanId: null,
         },
       });
+      expect(promo.grantToUser).not.toHaveBeenCalled();
     } finally {
       jest.useRealTimers();
     }

@@ -6,7 +6,10 @@ import {
   InternalServerErrorException,
 } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
-import { PREMIUM_PROMO_PLAN_CODE } from './promo/premium-promo.service';
+import {
+  PREMIUM_PROMO_PLAN_CODE,
+  PremiumPromoService,
+} from './promo/premium-promo.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { ConfigService } from '@nestjs/config';
 import { LogsService } from '../logs/logs.service';
@@ -67,6 +70,7 @@ export class SubscriptionsService {
     private userNotificationsService: UserNotificationsService,
     private adminNotificationsService: AdminNotificationsService,
     private payfestClient: PayfestClientService,
+    private premiumPromoService: PremiumPromoService,
   ) {}
 
   async getPlans() {
@@ -1545,20 +1549,20 @@ export class SubscriptionsService {
     });
 
     for (const { userId } of candidates) {
-      await this.prisma.$transaction(async (tx) => {
+      const shouldGrantPromo = await this.prisma.$transaction(async (tx) => {
         await this.lockSubscriptionOwner(tx, userId);
         const active = await tx.userSubscription.findFirst({
           where: { userId, status: SubscriptionStatus.ACTIVE },
           include: { scheduledPlan: true },
           orderBy: { createdAt: 'desc' },
         });
-        if (active && (!active.endDate || active.endDate > now)) return;
+        if (active && (!active.endDate || active.endDate > now)) return false;
 
         const queued = await tx.userSubscription.findFirst({
           where: { userId, status: SubscriptionStatus.SCHEDULED },
           orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
         });
-        if (!active && !queued) return;
+        if (!active && !queued) return false;
 
         if (active) {
           await tx.userSubscription.update({
@@ -1616,7 +1620,19 @@ export class SubscriptionsService {
             },
           });
         }
+        return (
+          !queued &&
+          (!active?.scheduledPlan || active.scheduledPlan.code === 'FREE')
+        );
       });
+
+      if (shouldGrantPromo) {
+        await this.premiumPromoService.grantToUser(userId).catch((err) => {
+          this.logger.error(
+            `Premium promo grant failed for ${userId}: ${String(err)}`,
+          );
+        });
+      }
     }
   }
 }

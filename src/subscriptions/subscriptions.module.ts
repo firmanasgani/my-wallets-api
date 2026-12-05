@@ -9,6 +9,7 @@ import { PrismaModule } from '../prisma/prisma.module';
 import { MinioModule } from '../common/minio/minio.module';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { PayfestModule } from '../payfest/payfest.module';
+import { PromoModule } from './promo/promo.module';
 
 @Module({
   imports: [
@@ -18,6 +19,7 @@ import { PayfestModule } from '../payfest/payfest.module';
     MinioModule,
     NotificationsModule,
     PayfestModule,
+    PromoModule,
   ],
   controllers: [
     SubscriptionsController,

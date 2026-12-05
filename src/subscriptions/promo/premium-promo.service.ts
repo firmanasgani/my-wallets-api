@@ -16,8 +16,8 @@ export const PREMIUM_PROMO_PLAN_CODE = 'PREMIUM_PROMO_3M';
 const DEFAULT_PROMO_DAYS = 90;
 
 /**
- * "Premium gratis 3 bulan pertama" — every free-tier user who has never paid
- * for a plan gets Premium for 3 months, automatically and only once.
+ * "Premium gratis 3 bulan pertama" — eligible free-tier users get Premium
+ * for 3 months, automatically and only once, including after a downgrade.
  *
  *  - New signups: granted right after registration.
  *  - Existing free users: backfilled at startup and by a daily cron (the
@@ -63,8 +63,7 @@ export class PremiumPromoService implements OnApplicationBootstrap {
 
   /**
    * Who qualifies: active users on the free tier (no active non-FREE plan)
-   * who never had a paid plan and never received the promo. Demo accounts
-   * are excluded.
+   * who never received the promo. Demo accounts are excluded.
    */
   eligibilityWhere(): Prisma.UserWhereInput {
     return {
@@ -80,7 +79,6 @@ export class PremiumPromoService implements OnApplicationBootstrap {
             },
           },
         },
-        { subscriptions: { none: { plan: { price: { gt: 0 } } } } },
       ],
     };
   }

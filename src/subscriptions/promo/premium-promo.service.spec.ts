@@ -39,7 +39,7 @@ describe('PremiumPromoService', () => {
     process.env = env;
   });
 
-  it('only targets free-tier users who never paid and never got the promo', () => {
+  it('targets free-tier users who have not received the promo, including former paid users', () => {
     const { service } = setup();
     expect(service.eligibilityWhere()).toEqual({
       isActive: true,
@@ -54,7 +54,6 @@ describe('PremiumPromoService', () => {
             },
           },
         },
-        { subscriptions: { none: { plan: { price: { gt: 0 } } } } },
       ],
     });
   });
